@@ -478,25 +478,28 @@ export async function getReviewDetails(reviewId: string): Promise<PerformanceRev
 
         // Find the previous completed review for this employee
         let previousReviewData: { averageScore?: number; scores?: Record<string, number> } = {};
-        const currentPeriodDate = parse(reviewData.period, 'yyyy-MM', new Date());
-        const previousPeriod = format(subMonths(currentPeriodDate, 1), 'yyyy-MM');
-        
-        const previousReviewQuery = query(
-            collection(db, 'reviews'),
-            where('employeeId', '==', reviewData.employeeId),
-            where('period', '==', previousPeriod),
-            where('status', '==', 'Concluída'),
-            limit(1)
-        );
-        const previousReviewSnapshot = await getDocs(previousReviewQuery);
-        
-        if (!previousReviewSnapshot.empty) {
-            const prevReview = previousReviewSnapshot.docs[0].data();
-            previousReviewData = {
-                averageScore: prevReview.averageScore,
-                scores: prevReview.scores,
-            };
+        if (reviewData.period) {
+            const currentPeriodDate = parse(reviewData.period, 'yyyy-MM', new Date());
+            const previousPeriod = format(subMonths(currentPeriodDate, 1), 'yyyy-MM');
+            
+            const previousReviewQuery = query(
+                collection(db, 'reviews'),
+                where('employeeId', '==', reviewData.employeeId),
+                where('period', '==', previousPeriod),
+                where('status', '==', 'Concluída'),
+                limit(1)
+            );
+            const previousReviewSnapshot = await getDocs(previousReviewQuery);
+            
+            if (!previousReviewSnapshot.empty) {
+                const prevReview = previousReviewSnapshot.docs[0].data();
+                previousReviewData = {
+                    averageScore: prevReview.averageScore,
+                    scores: prevReview.scores,
+                };
+            }
         }
+
 
         const completedAtTimestamp = reviewData.completedAt as Timestamp;
 
@@ -650,16 +653,15 @@ export async function addObservationForUser(data: { managerId: string; employeeI
     );
     const querySnapshot = await getDocs(q);
     
-    const employeeSnap = await getDoc(doc(db, 'users', employeeId));
-    if (!employeeSnap.exists()) {
-        return { success: false, message: 'Colaborador não encontrado.' };
+    const [employeeSnap, managerSnap] = await Promise.all([
+        getDoc(doc(db, 'users', employeeId)),
+        getDoc(doc(db, 'users', managerId))
+    ]);
+
+    if (!employeeSnap.exists() || !managerSnap.exists()) {
+        return { success: false, message: 'Colaborador ou autor não encontrado.' };
     }
     const employeeData = employeeSnap.data();
-    
-    const managerSnap = await getDoc(doc(db, 'users', managerId));
-     if (!managerSnap.exists()) {
-        return { success: false, message: 'Gestor não encontrado.' };
-    }
     const managerData = managerSnap.data();
 
     let reviewId: string;
@@ -667,6 +669,7 @@ export async function addObservationForUser(data: { managerId: string; employeeI
     if (!querySnapshot.empty) {
       reviewId = querySnapshot.docs[0].id;
     } else {
+      // Create a new review if one doesn't exist for the period
       let departmentName = 'N/A';
       if (employeeData.departmentId) {
         const deptSnap = await getDoc(doc(db, 'departments', employeeData.departmentId));
@@ -675,11 +678,29 @@ export async function addObservationForUser(data: { managerId: string; employeeI
         }
       }
 
-      const assignedTemplates = await getAssignedTemplatesForManager(managerId);
-      if (assignedTemplates.length === 0) {
-        return { success: false, message: 'Nenhum modelo de avaliação foi atribuído a você. Peça ao RH para atribuir um modelo antes de adicionar observações.' };
+      let template: ReviewTemplate | undefined;
+      // For Admins, get the first available template. For Managers, get their assigned one.
+      if (managerData.role === 'Administrador') {
+          const allTemplates = await getReviewTemplates();
+          if (allTemplates.length > 0) {
+              template = allTemplates[0];
+          }
+      } else {
+          const assignedTemplates = await getAssignedTemplatesForManager(managerId);
+          if (assignedTemplates.length > 0) {
+              template = assignedTemplates[0];
+          }
       }
-      const template = assignedTemplates[0];
+      
+      if (!template) {
+        return { success: false, message: 'Nenhum modelo de avaliação foi encontrado para criar a avaliação. Peça ao RH para criar ou atribuir um modelo.' };
+      }
+
+      // Figure out who the employee's direct manager is. If they don't have one, assign it to the author of the observation.
+      const employeeUser = (await getUsers()).find(u => u.id === employeeId);
+      const allDepartments = await getDepartments();
+      const employeeDepartment = allDepartments.find(d => d.id === employeeUser?.departmentId);
+      const finalManagerId = employeeDepartment?.leaderId || managerId;
 
       const newReviewData = {
           employee: employeeData.name,
@@ -688,7 +709,7 @@ export async function addObservationForUser(data: { managerId: string; employeeI
           department: departmentName,
           date: new Date(),
           status: 'Pendente',
-          managerId: managerId,
+          managerId: finalManagerId,
           templateId: template.id,
           templateName: template.name,
           period: observationPeriod,
@@ -1263,7 +1284,7 @@ export async function backfillAverageScores(): Promise<{success: boolean, messag
         snapshot.forEach(doc => {
             const reviewData = doc.data();
             // Check if averageScore is missing or not a number
-            if (!('averageScore' in reviewData) || typeof reviewData.averageScore !== 'number') {
+            if (reviewData.averageScore === undefined || reviewData.averageScore === null || typeof reviewData.averageScore !== 'number') {
                 const scores = reviewData.scores;
                 if (scores && typeof scores === 'object' && Object.keys(scores).length > 0) {
                     const scoreValues = Object.values(scores).map(Number);
